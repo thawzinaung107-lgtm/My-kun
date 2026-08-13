@@ -230,6 +230,78 @@ describe('manager shared data store', () => {
     await store.close()
   })
 
+  it('clamps manager-mediated memory retrieval to maxInjectedRecords', async () => {
+    const store = await dataStore()
+    const config = { enabled: true, scopes: ['workspace'], maxInjectedRecords: 2 }
+    for (let i = 0; i < 3; i += 1) {
+      await store.executeMemory('createWithId', {
+        config,
+        value: {
+          id: `mem_r${i}`,
+          input: {
+            content: `Use pnpm for frontend installs ${i}`,
+            scope: 'workspace',
+            workspace: '/tmp/shared-workspace'
+          }
+        }
+      })
+    }
+    const records = await store.executeMemory('retrieve', {
+      config,
+      value: { query: 'pnpm frontend', workspace: '/tmp/shared-workspace' }
+    }) as Array<{ id: string }>
+    expect(records).toHaveLength(2)
+    await store.close()
+  })
+
+  it('applies the scopes injection allow-list through the manager', async () => {
+    const store = await dataStore()
+    const config = { enabled: true, scopes: ['workspace'], maxInjectedRecords: 8 }
+    await store.executeMemory('createWithId', {
+      config,
+      value: { id: 'mem_scope_user', input: { content: 'User prefers pnpm', scope: 'user' } }
+    })
+    await store.executeMemory('createWithId', {
+      config,
+      value: { id: 'mem_scope_ws', input: { content: 'Workspace prefers pnpm', scope: 'workspace', workspace: '/tmp/scope-ws' } }
+    })
+    const records = await store.executeMemory('retrieve', {
+      config,
+      value: { query: 'pnpm', workspace: '/tmp/scope-ws' }
+    }) as Array<{ scope: string }>
+    expect(records.map((record) => record.scope)).toEqual(['workspace'])
+    await store.close()
+  })
+
+  it('keeps a scored workspace memory through the manager when user memories fill the cap', async () => {
+    const store = await dataStore()
+    const config = { enabled: true, scopes: ['user', 'workspace'], maxInjectedRecords: 8 }
+    for (let i = 0; i < 8; i += 1) {
+      await store.executeMemory('createWithId', {
+        config,
+        value: { id: `mem_quota_user_${i}`, input: { content: `User preference number ${i}`, scope: 'user' } }
+      })
+    }
+    await store.executeMemory('createWithId', {
+      config,
+      value: {
+        id: 'mem_quota_ws',
+        input: {
+          content: 'The monorepo uses pnpm for installs and vitest for tests',
+          scope: 'workspace',
+          workspace: '/tmp/shared-workspace'
+        }
+      }
+    })
+    const records = await store.executeMemory('retrieve', {
+      config,
+      value: { query: 'pnpm vitest monorepo', workspace: '/tmp/shared-workspace' }
+    }) as Array<{ scope: string }>
+    expect(records).toHaveLength(8)
+    expect(records.some((record) => record.scope === 'workspace')).toBe(true)
+    await store.close()
+  })
+
   it('owns Graph journals and snapshots for both runtime clients', async () => {
     const store = await dataStore()
     const config = testGraphConfig()

@@ -104,6 +104,48 @@ describe('Memory store and recall', () => {
     expect((await store.list({ all: true })).find((item) => item.id === 'legacy')).toBeTruthy()
   })
 
+  it('filters memories below the configured min confidence', async () => {
+    let now = '2026-06-03T00:00:00.000Z'
+    const store = new FileMemoryStore({
+      rootDir: join(dir, 'memory'),
+      config: memoryConfig({ minConfidence: 0.2 }),
+      nowIso: () => now,
+      idGenerator: () => `mem_${nextId++}`,
+      confidenceHalfLifeMs: 1_000
+    })
+    const memory = await store.create({
+      content: 'Observed project uses Vite 5',
+      scope: 'workspace',
+      workspace: '/tmp/ws',
+      provenance: { kind: 'tool', turnId: 'turn_1', origin: 'memory_create' }
+    })
+    expect(memory.confidence).toBe(0.7)
+    expect(await store.retrieve({ query: 'Vite 5', workspace: '/tmp/ws', limit: 3 })).toHaveLength(1)
+
+    now = '2026-06-03T00:00:02.000Z' // 2s → 0.7 * 2^-2 = 0.175 < 0.2
+    expect(await store.retrieve({ query: 'Vite 5', workspace: '/tmp/ws', limit: 3 })).toEqual([])
+    expect((await store.diagnostics()).activeCount).toBe(0)
+  })
+
+  it('keeps faded memories when min confidence is set to 0', async () => {
+    let now = '2026-06-03T00:00:00.000Z'
+    const store = new FileMemoryStore({
+      rootDir: join(dir, 'memory'),
+      config: memoryConfig({ minConfidence: 0 }),
+      nowIso: () => now,
+      idGenerator: () => `mem_${nextId++}`,
+      confidenceHalfLifeMs: 1_000
+    })
+    await store.create({
+      content: 'Observed project uses Vite 5',
+      scope: 'workspace',
+      workspace: '/tmp/ws',
+      provenance: { kind: 'tool', turnId: 'turn_1', origin: 'memory_create' }
+    })
+    now = '2026-06-03T00:00:02.000Z'
+    expect(await store.retrieve({ query: 'Vite 5', workspace: '/tmp/ws', limit: 3 })).toHaveLength(1)
+  })
+
   it('supersedes older memories and preserves user corrections', async () => {
     const store = createStore()
     const older = await store.create({
@@ -130,7 +172,8 @@ describe('Memory store and recall', () => {
       content: 'Use Bun for frontend installs',
       correctedFrom: 'Use pnpm for frontend installs',
       confidence: 1,
-      provenance: { kind: 'user' }
+      anchored: true,
+      provenance: { kind: 'tool', origin: 'package-manager-check' }
     })
   })
 
@@ -212,6 +255,9 @@ describe('Memory store and recall', () => {
     expect(result.item).toMatchObject({ kind: 'tool_result', isError: false })
     expect(await store.list({ workspace: '/tmp/ws' })).toHaveLength(1)
     expect(await store.list({ workspace: '/tmp/forged' })).toEqual([])
+    expect((await store.list({ workspace: '/tmp/ws' }))[0]).toMatchObject({
+      provenance: { kind: 'tool', origin: 'memory_create' }
+    })
   })
 
   it('injects relevant memories into AgentLoop metadata and stops after deletion', async () => {
@@ -407,6 +453,45 @@ describe('Memory store and recall', () => {
     // No .tmp leftover from the atomic write.
     const entries = await readdir(join(dir, 'memory'))
     expect(entries.filter((entry) => entry.includes('.tmp'))).toEqual([])
+  })
+
+  async function runTurnWithMemories(count: number, maxInjectedRecords: number) {
+    const store = createStore({ maxInjectedRecords })
+    for (let i = 0; i < count; i += 1) {
+      await store.create({
+        content: `Project setup fact ${i}: prefer pnpm for frontend installs`,
+        scope: 'workspace',
+        workspace: '/tmp/ws'
+      })
+    }
+    const seenRequests: ModelRequest[] = []
+    const model: ModelClient = {
+      provider: 'fake',
+      model: 'fake',
+      async *stream(request) {
+        seenRequests.push(request)
+        yield { kind: 'completed', stopReason: 'stop' }
+      }
+    }
+    const h = makeHarness(model, { memoryStore: store })
+    await bootstrapThread(h, { workspace: '/tmp/ws', request: { prompt: 'prefer pnpm for frontend installs?' } })
+    await h.loop.runTurn(h.threadId, h.turnId)
+    return {
+      injectedCount: (await h.turns.getTurn(h.threadId, h.turnId))?.injectedMemoryIds?.length ?? 0,
+      instructions: seenRequests.at(-1)?.contextInstructions?.join('\n') ?? ''
+    }
+  }
+
+  it('injects up to a raised maxInjectedRecords per turn', async () => {
+    const { injectedCount, instructions } = await runTurnWithMemories(10, 12)
+    expect(injectedCount).toBe(10)
+    expect(instructions.match(/- \[mem_/g)).toHaveLength(10)
+  })
+
+  it('injects at most maxInjectedRecords memories per turn', async () => {
+    const { injectedCount, instructions } = await runTurnWithMemories(3, 2)
+    expect(injectedCount).toBe(2)
+    expect(instructions.match(/- \[mem_/g)).toHaveLength(2)
   })
 
   function createStore(overrides: Partial<MemoryCapabilityConfig> = {}) {

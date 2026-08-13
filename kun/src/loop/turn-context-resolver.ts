@@ -1,6 +1,7 @@
 import type { ModelCapabilityMetadata } from '../contracts/capabilities.js'
+import type { TurnItem } from '../contracts/items.js'
 import type { MemoryRecord } from '../contracts/memory.js'
-import type { ThreadRecord } from '../contracts/threads.js'
+import type { ThreadGoal, ThreadRecord } from '../contracts/threads.js'
 import type { Turn } from '../contracts/turns.js'
 import type { ActingTurnModelRoute } from '../contracts/turns.js'
 import type { TurnClientSurface } from '../contracts/turns.js'
@@ -11,6 +12,7 @@ import {
   DEFAULT_SANDBOX_MODE
 } from '../contracts/policy.js'
 import type { InstructionRuntime, InstructionTurnResolution } from '../instructions/instruction-runtime.js'
+import { ngrams } from '../domain/memory-scoring.js'
 import type { MemoryStore } from '../memory/memory-store.js'
 import type { GuiPlanContext, ToolHost, ToolHostContext } from '../ports/tool-host.js'
 import type { SkillRuntime, SkillTurnResolution } from '../skills/skill-runtime.js'
@@ -24,6 +26,7 @@ import {
   todoContinuationInstruction
 } from './continuation-instructions.js'
 import { isStalePlanContext } from './plan-mode.js'
+import { toolResultTextWithoutImages } from './tool-result-image.js'
 import { createToolDiscoveryContext } from './tool-discovery-context-factory.js'
 import type {
   PreparedTurnContext,
@@ -42,6 +45,10 @@ const EMPTY_INSTRUCTION_RESOLUTION: InstructionTurnResolution = {
   sources: [],
   injectedBytes: 0
 }
+
+const MEMORY_QUERY_TOTAL_BUDGET = 1200
+const MEMORY_QUERY_FRAGMENT_BUDGET = 200
+const MEMORY_QUERY_TOOL_BUDGET = 300
 
 /** Stable, policy-relevant identity of a turn before resolving its schemas. */
 export type TurnModeContext = Readonly<{
@@ -132,7 +139,9 @@ export class TurnContextResolver {
         Promise.resolve(EMPTY_INSTRUCTION_RESOLUTION),
       retrieveMemories(memoryStore, {
         prompt: input.turn.prompt,
-        workspace
+        workspace,
+        threadGoal: input.thread.goal,
+        history: input.history
       })
     ])
     const planTurnActive = !input.mode.dedicatedSvgTurn && !input.mode.planContextStale && (
@@ -289,16 +298,58 @@ export function resolveTurnModeContext(input: {
 
 async function retrieveMemories(
   memoryStore: TurnContextResolverDeps['memoryStore'],
-  input: { prompt: string; workspace: string }
+  input: { prompt: string; workspace: string; threadGoal?: ThreadGoal; history?: readonly TurnItem[] }
 ): Promise<MemoryRecord[]> {
   if (!memoryStore) return []
   const memories = await memoryStore.retrieve({
-    query: input.prompt,
+    query: buildMemoryQuery(input.prompt, input.threadGoal, input.history),
     workspace: input.workspace,
-    limit: 8
+    // A degenerate prompt like "继续" produces a single n-gram and scores the
+    // workspace/project pool empty; the store then falls back to recently
+    // updated records. Longer prompts keep scored retrieval.
+    allowRecencyFallback: ngrams(input.prompt).size < 2
   })
   memoryStore.setLastInjected(memories.map((memory) => memory.id))
   return memories
+}
+
+/**
+ * Compose the retrieval query from the turn prompt plus recent thread context.
+ * The query is consumed only by the store's n-gram scoring and never rendered
+ * into the model request, so widening it is free in prompt tokens. Continuation
+ * turns ("继续") that share zero n-grams with stored content otherwise score
+ * the workspace/project pool empty.
+ */
+function buildMemoryQuery(
+  prompt: string,
+  goal: ThreadGoal | undefined,
+  history: readonly TurnItem[] | undefined
+): string {
+  const parts: string[] = [prompt]
+  if (goal?.status === 'active') parts.push(goal.objective)
+  if (history) {
+    const lastUser = lastItemOfKind(history, 'user_message')
+    if (lastUser?.text) parts.push(lastUser.text.slice(0, MEMORY_QUERY_FRAGMENT_BUDGET))
+    const lastAssistant = lastItemOfKind(history, 'assistant_text')
+    if (lastAssistant?.text) parts.push(lastAssistant.text.slice(0, MEMORY_QUERY_FRAGMENT_BUDGET))
+    const lastTool = lastItemOfKind(history, 'tool_result')
+    if (lastTool) {
+      const summary = toolResultTextWithoutImages(lastTool.output)
+      if (summary) parts.push(summary.slice(0, MEMORY_QUERY_TOOL_BUDGET))
+    }
+  }
+  return parts.filter(Boolean).join(' ').slice(0, MEMORY_QUERY_TOTAL_BUDGET)
+}
+
+function lastItemOfKind<K extends 'user_message' | 'assistant_text' | 'tool_result'>(
+  history: readonly TurnItem[],
+  kind: K
+): (TurnItem & { kind: K }) | undefined {
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const item = history[i]
+    if (item?.kind === kind) return item as TurnItem & { kind: K }
+  }
+  return undefined
 }
 
 function normalizeApprovalPolicy(value: string | undefined): ToolHostContext['approvalPolicy'] {
